@@ -16,7 +16,8 @@ export async function withPostgres<T>(
     sql = postgres(dsn, {
       max: 1,
       connect_timeout: 5,
-      connection: { statement_timeout: "5s", lock_timeout: "4s" },
+      connection: { statement_timeout: 5000, lock_timeout: 4000 },
+      onnotice: () => {},
     });
     return await operation(sql);
   } catch (error) {
