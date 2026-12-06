@@ -8,10 +8,11 @@ import { help } from "./help.js";
 import { addSchedule, enableSchedule, listSchedules, loadRun, migrate, runDue, withPostgres } from "./postgres.js";
 import { renderReport } from "./reporting.js";
 import { scenarioFromJson } from "./scenario.js";
+import { startWebServer } from "./web.js";
 
 type Command = Exclude<keyof typeof help, "">;
 
-const program = "python -m autonomous_maintenance";
+const program = "autonomous-maintenance";
 const commands = Object.keys(help).filter(Boolean);
 const flags = {
   "schedule-add": ["objective", "interval-seconds", "first-due", "scenario"],
@@ -167,6 +168,16 @@ async function readScenario(path: string | undefined) {
 }
 
 async function main(args: string[]): Promise<void> {
+  if (args.length === 0) {
+    const dsn = process.env.AUTOMAINTAINER_DSN;
+    if (!dsn) {
+      console.error("Set AUTOMAINTAINER_DSN to the PostgreSQL connection string");
+      process.exitCode = 1;
+      return;
+    }
+    await startWebServer(dsn);
+    return;
+  }
   try {
     const parsed = parse(args);
     if ("help" in parsed) {

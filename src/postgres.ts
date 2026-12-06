@@ -211,3 +211,51 @@ export async function runDue(sql: Sql, limit: number): Promise<WorkflowSnapshot[
   }
   return outcomes;
 }
+
+export interface TaskRow {
+  run_id: string;
+  objective: string;
+  state: string;
+  created_at: string;
+}
+
+export async function listTasks(sql: Sql): Promise<TaskRow[]> {
+  return sql<TaskRow[]>`
+    SELECT run.id AS run_id,
+           task.data->>'objective' AS objective,
+           run.snapshot->'run'->>'state' AS state,
+           run.snapshot->'run'->>'created_at' AS created_at
+    FROM maintenance_runs AS run
+    JOIN maintenance_tasks AS task ON task.id = run.task_id
+    ORDER BY run.snapshot->'run'->>'created_at' DESC, run.id
+  `;
+}
+
+export async function createTask(sql: Sql, objective: string, repositoryPath: string): Promise<string> {
+  const repository = { id: randomUUID(), local_path: repositoryPath };
+  const task = { id: randomUUID(), repository_id: repository.id, objective, created_at: new Date().toISOString() };
+  const run = {
+    id: randomUUID(), task_id: task.id, state: "pending" as const, created_at: task.created_at,
+  };
+  const snapshot: WorkflowSnapshot = {
+    repository, task, simulation: { checks: [], diff: "Simulation fixture; no repository diff." },
+    run, plan: null, transitions: [], attempts: [], approvals: [],
+    resume_state: null, active: false, limits: { timeout_seconds: 60, max_context_bytes: 65536 },
+    max_attempts: 2, worktree: null, review: null, live: false, failure: null,
+  };
+  await sql.begin(async (transaction) => {
+    await transaction`
+      INSERT INTO maintenance_repositories (id, data)
+      VALUES (${repository.id}, ${JSON.stringify(repository)}::text::jsonb)
+    `;
+    await transaction`
+      INSERT INTO maintenance_tasks (id, repository_id, data)
+      VALUES (${task.id}, ${repository.id}, ${JSON.stringify(task)}::text::jsonb)
+    `;
+    await transaction`
+      INSERT INTO maintenance_runs (id, task_id, revision, snapshot)
+      VALUES (${run.id}, ${task.id}, 0, ${JSON.stringify(snapshot)}::text::jsonb)
+    `;
+  });
+  return run.id;
+}
