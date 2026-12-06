@@ -145,7 +145,7 @@ test("builds the TypeScript entry point from scratch", async (t) => {
       const earlierDue = "2029-12-31T23:59:59.123456+00:00";
       const earlier = { ...configuration, id: earlierId, name: "paused" };
       await sql`
-        INSERT INTO maintenance_schedules VALUES (${earlierId}, ${sql.json(earlier)}, ${earlierDue}, false)
+        INSERT INTO maintenance_schedules VALUES (${earlierId}, ${sql.json(earlier)}, ${earlierDue}::text::timestamptz, false)
       `;
       const before = await sql`SELECT * FROM maintenance_schedules ORDER BY id`;
       assert.equal(
