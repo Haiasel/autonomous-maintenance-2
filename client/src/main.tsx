@@ -7,6 +7,9 @@ type Task = {
   objective: string;
   state: string;
   created_at: string;
+  plan: { summary: string; steps: { change: string; files: string[]; verification: string }[] } | null;
+  simulation: { diff: string; checks: { name: string; status: string; output: string }[] };
+  review: { diff: string; digest: string; checks: { name: string; status: string; output: string }[] } | null;
 };
 
 function App() {
@@ -15,6 +18,7 @@ function App() {
   const [repository, setRepository] = useState(".");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [accepting, setAccepting] = useState<string | null>(null);
 
   async function refresh() {
     try {
@@ -50,6 +54,34 @@ function App() {
       setError(reason instanceof Error ? reason.message : "Could not create task");
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function accept(runId: string) {
+    setAccepting(runId);
+    setError("");
+    try {
+      const response = await fetch(`/api/tasks/${runId}/accept`, { method: "POST" });
+      if (!response.ok) throw new Error(await response.text());
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not accept task");
+    } finally {
+      setAccepting(null);
+    }
+  }
+
+  async function approve(runId: string, gate: "implementation" | "final_review") {
+    setAccepting(runId);
+    setError("");
+    try {
+      const response = await fetch(`/api/tasks/${runId}/approve/${gate}`, { method: "POST" });
+      if (!response.ok) throw new Error(await response.text());
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not approve task");
+    } finally {
+      setAccepting(null);
     }
   }
 
@@ -107,6 +139,30 @@ function App() {
                 <span className={`status status-${task.state}`}>
                   {task.state.replaceAll("_", " ")}
                 </span>
+                {(task.state === "pending" || task.state === "awaiting_implementation_approval" || task.state === "awaiting_approval") && (
+                  <button
+                    disabled={accepting !== null}
+                    onClick={() => void (task.state === "pending"
+                      ? accept(task.run_id)
+                      : approve(task.run_id, task.state === "awaiting_implementation_approval" ? "implementation" : "final_review"))}
+                  >
+                    {accepting === task.run_id ? "Working…" : task.state === "pending" ? "Accept"
+                      : task.state === "awaiting_implementation_approval" ? "Approve plan" : "Approve completion"}
+                  </button>
+                )}
+                {(task.state === "awaiting_implementation_approval" || task.state === "awaiting_approval") && (
+                  <details className="run-details">
+                    <summary>Review</summary>
+                    {task.plan && <p><strong>Plan</strong> {task.plan.summary}</p>}
+                    {task.plan?.steps.map((step, index) => (
+                      <p key={index}>{step.change} Files: {step.files.join(", ") || "None"}. Verify: {step.verification}</p>
+                    ))}
+                    {task.state === "awaiting_approval" && <>
+                      <p><strong>Worktree diff</strong><pre>{task.review?.diff}</pre></p>
+                      {task.review?.checks.map((check) => <p key={check.name}>{check.name}: {check.status}. {check.output}</p>)}
+                    </>}
+                  </details>
+                )}
               </article>
             ))}
           </div>

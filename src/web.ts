@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 
-import { createTask, listTasks, withPostgres } from "./postgres.js";
+import { acceptTask, approveTask, createTask, listTasks, withPostgres } from "./postgres.js";
 
 export async function startWebServer(dsn: string): Promise<void> {
   const server = createServer(async (request, response) => {
@@ -33,6 +33,20 @@ export async function startWebServer(dsn: string): Promise<void> {
         await withPostgres(dsn, (sql) => createTask(sql, objective, repository));
         response.writeHead(201, { "content-type": "application/json" });
         response.end("{}");
+        return;
+      }
+      const acceptMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/accept$/i.exec(request.url ?? "");
+      if (request.method === "POST" && acceptMatch) {
+        await withPostgres(dsn, (sql) => acceptTask(sql, acceptMatch[1]));
+        response.writeHead(204);
+        response.end();
+        return;
+      }
+      const approvalMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/approve\/(implementation|final_review)$/i.exec(request.url ?? "");
+      if (request.method === "POST" && approvalMatch) {
+        await withPostgres(dsn, (sql) => approveTask(sql, approvalMatch[1], approvalMatch[2] as "implementation" | "final_review"));
+        response.writeHead(204);
+        response.end();
         return;
       }
       if (request.method !== "GET") {

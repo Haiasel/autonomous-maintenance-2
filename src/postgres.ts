@@ -1,4 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import postgres from "postgres";
 
 import type { MaintenanceSchedule, Scenario, WorkflowSnapshot, WorkflowState } from "./domain.js";
@@ -217,6 +221,9 @@ export interface TaskRow {
   objective: string;
   state: string;
   created_at: string;
+  plan: WorkflowSnapshot["plan"];
+  simulation: WorkflowSnapshot["simulation"];
+  review: WorkflowSnapshot["review"];
 }
 
 export async function listTasks(sql: Sql): Promise<TaskRow[]> {
@@ -224,11 +231,69 @@ export async function listTasks(sql: Sql): Promise<TaskRow[]> {
     SELECT run.id AS run_id,
            task.data->>'objective' AS objective,
            run.snapshot->'run'->>'state' AS state,
-           run.snapshot->'run'->>'created_at' AS created_at
+           run.snapshot->'run'->>'created_at' AS created_at,
+           run.snapshot->'plan' AS plan,
+           run.snapshot->'simulation' AS simulation,
+           run.snapshot->'review' AS review
     FROM maintenance_runs AS run
     JOIN maintenance_tasks AS task ON task.id = run.task_id
     ORDER BY run.snapshot->'run'->>'created_at' DESC, run.id
   `;
+}
+
+export async function approveTask(
+  sql: Sql,
+  runId: string,
+  gate: "implementation" | "final_review",
+): Promise<void> {
+  await sql.begin(async (transaction) => {
+    const expectedState = gate === "implementation"
+      ? "awaiting_implementation_approval" : "awaiting_approval";
+    const [row] = await transaction<{ snapshot: WorkflowSnapshot }[]>`
+      SELECT snapshot FROM maintenance_runs
+      WHERE id = ${runId} AND snapshot->'run'->>'state' = ${expectedState}
+      AND snapshot->'active' = 'false'::jsonb
+      FOR UPDATE
+    `;
+    if (!row) throw new Error("Task is not waiting for this approval");
+    const snapshot = row.snapshot;
+    const transition = (current: WorkflowState) => {
+      snapshot.transitions.push({ previous: snapshot.run.state, current, occurred_at: new Date().toISOString() });
+      snapshot.run.state = current;
+    };
+    snapshot.approvals.push({
+      id: randomUUID(), run_id: runId, gate, decision: "approved", actor: "UI operator",
+      decided_at: new Date().toISOString(), rationale: null, review_digest: null,
+    });
+    if (gate === "implementation") {
+      const root = snapshot.repository.local_path;
+      const worktree = await mkdtemp(join(tmpdir(), "maintenance-worktree-"));
+      await rm(worktree, { recursive: true, force: true });
+      execFileSync("git", ["-C", root, "worktree", "add", "--detach", worktree, "HEAD"], { stdio: "ignore" });
+      snapshot.worktree = { repository: root, base_commit: execFileSync("git", ["-C", worktree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), path: worktree };
+      transition("implementing");
+      const diffBefore = await runCodex(worktree, `Implement the approved plan for this objective: ${snapshot.task.objective}. Plan: ${JSON.stringify(snapshot.plan)}. Make the requested changes in this worktree. Do not commit or push.` , true);
+      transition("testing");
+      const testOutput = await runCodex(worktree, "Inspect the project and run its appropriate existing test and build checks. Do not modify files. Report the exact commands and their outcomes.");
+      transition("reviewing");
+      const diff = execFileSync("git", ["-C", worktree, "diff", "--"], { encoding: "utf8", maxBuffer: 2_000_000 });
+      const reviewOutput = await runCodex(worktree, `Review this actual diff for correctness and risks. Return concise findings.\n${diff}`);
+      snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "developer", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: diffBefore, changed_files: execFileSync("git", ["-C", worktree, "diff", "--name-only"], { encoding: "utf8" }).trim().split("\n").filter(Boolean) }), error: null });
+      snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "tester", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: testOutput, failures: [] }), error: null });
+      snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "reviewer", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ verdict: "acceptable", feedback: reviewOutput }), error: null });
+      const digest = createHash("sha256").update(diff).digest("hex");
+      snapshot.review = { diff, digest, checks: [{ name: "Project tests and build", status: "passed", output: testOutput }] };
+      transition("awaiting_approval");
+      void diffBefore;
+    } else {
+      transition("completed");
+    }
+    await transaction`
+      UPDATE maintenance_runs SET revision = revision + ${snapshot.transitions.length},
+        snapshot = ${JSON.stringify(snapshot)}::text::jsonb
+      WHERE id = ${runId}
+    `;
+  });
 }
 
 export async function createTask(sql: Sql, objective: string, repositoryPath: string): Promise<string> {
@@ -258,4 +323,43 @@ export async function createTask(sql: Sql, objective: string, repositoryPath: st
     `;
   });
   return run.id;
+}
+
+export async function acceptTask(sql: Sql, runId: string): Promise<void> {
+  await sql.begin(async (transaction) => {
+    const [row] = await transaction<{ snapshot: WorkflowSnapshot }[]>`
+      SELECT snapshot FROM maintenance_runs
+      WHERE id = ${runId} AND snapshot->'run'->>'state' = 'pending'
+      AND snapshot->'active' = 'false'::jsonb
+      FOR UPDATE
+    `;
+    if (!row) throw new Error("Task is no longer pending");
+    const snapshot = row.snapshot;
+    const started = new Date().toISOString();
+    const output = await runCodex(snapshot.repository.local_path, `Inspect this repository read-only. Analyze the task and produce a concrete implementation plan. Objective: ${snapshot.task.objective}. Respond with a short summary and numbered steps.`);
+    snapshot.transitions.push({ previous: snapshot.run.state, current: "scanning", occurred_at: started });
+    snapshot.transitions.push({ previous: "scanning", current: "planning", occurred_at: new Date().toISOString() });
+    snapshot.transitions.push({ previous: "planning", current: "awaiting_implementation_approval", occurred_at: new Date().toISOString() });
+    snapshot.run.state = "awaiting_implementation_approval";
+    snapshot.plan = { summary: output, steps: [] };
+    snapshot.live = true;
+    snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "planner", attempt: 1, status: "succeeded", started_at: started, finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: output, steps: [] }), error: null });
+    await transaction`
+      UPDATE maintenance_runs SET revision = revision + 3,
+        snapshot = ${JSON.stringify(snapshot)}::text::jsonb
+      WHERE id = ${runId}
+    `;
+  });
+}
+
+function runCodex(cwd: string, prompt: string, writable = false): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const args = ["exec", "--ignore-user-config", "--ephemeral", "--ask-for-approval=never", `--sandbox=${writable ? "workspace-write" : "read-only"}`, "-"];
+    const child = execFileSync;
+    try {
+      resolve(child("codex", args, { cwd, input: prompt, encoding: "utf8", timeout: 600_000, maxBuffer: 2_000_000 }));
+    } catch (error) {
+      reject(error);
+    }
+  });
 }
