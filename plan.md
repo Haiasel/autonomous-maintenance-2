@@ -19,6 +19,8 @@ The pinned source was exported into a disposable directory and run with the loca
 
 The first workflow is `schedule-list`. In a disposable PostgreSQL database configured to return UTC timestamps, set `AUTOMAINTAINER_DSN`, run the reference's `migrate`, then run `schedule-add weekly . --objective "Check fixtures" --interval-seconds 60 --first-due 2030-01-01T00:00:00+00:00` from an empty disposable repository directory. Capture its generated UUID and use identical database fixtures for both CLIs. Invoke `python -m autonomous_maintenance schedule-list` and `npm start -- schedule-list`. Compare the CLI output after excluding npm's script header, or set `npm_config_loglevel=silent`. Expect one newline-terminated line of the form `<uuid>  enabled  2030-01-01T00:00:00+00:00  weekly`, empty stderr, status 0, and no database or repository changes.
 
+The pinned Python CLI was verified against disposable PostgreSQL 17 in UTC. Migration and fixture registration exited 0 with empty stderr. Listing returned the expected UUID, enabled state, UTC due time, and schedule name on one newline-terminated line. Repeating the list returned the same output, and the fixture directory remained empty.
+
 **Acceptance.** The pinned revision can be checked out and run, and the inventory can be verified against it. Select the smallest end-to-end maintenance workflow from that inventory. Record a disposable fixture, the invocation, and the expected output, exit status, and side effects for the selected workflow.
 
 ## 2. Port the first workflow
