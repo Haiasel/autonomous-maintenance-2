@@ -85,7 +85,7 @@ test("builds the TypeScript entry point from scratch", async (t) => {
   const project = mkdtempSync(join(tmpdir(), "autonomous-maintenance-smoke-"));
   t.after(() => rmSync(project, { recursive: true, force: true }));
 
-  for (const name of ["package.json", "tsconfig.json", "src", "node_modules"]) {
+  for (const name of ["package.json", "package-lock.json", "tsconfig.json", "src", "node_modules"]) {
     cpSync(new URL(name, projectRoot), join(project, name), {
       recursive: true,
       verbatimSymlinks: true,
