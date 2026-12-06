@@ -141,9 +141,18 @@ test("builds the TypeScript entry point from scratch", async (t) => {
       await sql`
         INSERT INTO maintenance_schedules VALUES (${id}, ${sql.json(configuration)}, ${due}, true)
       `;
-      const before = await sql`SELECT * FROM maintenance_schedules`;
-      assert.equal(runNpm(args, project, env), `${id}  enabled  ${due}  weekly\n`);
-      const after = await sql`SELECT * FROM maintenance_schedules`;
+      const earlierId = "00000000-0000-4000-8000-000000000003";
+      const earlierDue = "2029-12-31T23:59:59.123456+00:00";
+      const earlier = { ...configuration, id: earlierId, name: "paused" };
+      await sql`
+        INSERT INTO maintenance_schedules VALUES (${earlierId}, ${sql.json(earlier)}, ${earlierDue}, false)
+      `;
+      const before = await sql`SELECT * FROM maintenance_schedules ORDER BY id`;
+      assert.equal(
+        runNpm(args, project, env),
+        `${earlierId}  disabled  ${earlierDue}  paused\n${id}  enabled  ${due}  weekly\n`,
+      );
+      const after = await sql`SELECT * FROM maintenance_schedules ORDER BY id`;
       assert.deepEqual([...after], [...before]);
       await sql`DELETE FROM maintenance_schedules`;
       assert.equal(runNpm(args, project, env), "");
