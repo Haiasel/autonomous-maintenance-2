@@ -30,10 +30,10 @@ export async function withPostgres<T>(
     return await operation(sql);
   } catch (error) {
     if (error instanceof RecordNotFound) throw error;
-    const status = error instanceof Error && error.name === "PostgresError" && "code" in error
-      ? ` (${error.code})`
-      : "";
-    throw new Error(`PostgreSQL checkpoint operation failed${status}`);
+    if (error instanceof Error && error.name === "PostgresError" && "code" in error) {
+      throw new Error(`PostgreSQL checkpoint operation failed (${error.code})`);
+    }
+    throw error;
   } finally {
     await sql?.end({ timeout: 5 });
   }
@@ -354,7 +354,7 @@ export async function acceptTask(sql: Sql, runId: string): Promise<void> {
 
 function runCodex(cwd: string, prompt: string, writable = false): Promise<string> {
   return new Promise((resolve, reject) => {
-    const args = ["exec", "--ignore-user-config", "--ephemeral", "--ask-for-approval=never", `--sandbox=${writable ? "workspace-write" : "read-only"}`, "-"];
+    const args = ["exec", "--ignore-user-config", "--ephemeral", `--sandbox=${writable ? "workspace-write" : "read-only"}`, "-"];
     const child = execFileSync;
     try {
       resolve(child("codex", args, { cwd, input: prompt, encoding: "utf8", timeout: 600_000, maxBuffer: 2_000_000 }));
