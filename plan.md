@@ -46,3 +46,16 @@ In `test/smoke.test.mjs`, create a temporary project directory with the source, 
 Port the remaining commands and supported behaviors from the inventory. Turn the reference cases into repeatable comparisons using identical disposable inputs for both apps.
 
 **Acceptance.** Every inventoried command has passing comparisons for its documented success and failure cases, including outputs, exit codes, and side effects.
+
+### Running the comparison suite
+
+Use a disposable PostgreSQL server and a Python 3.13 environment with the pinned reference installed. The database role must be able to create and drop databases. The suite creates separate databases with UTC timestamps, compares the seven commands, and removes those databases afterward.
+
+```sh
+npm ci
+AUTOMAINTAINER_TEST_DSN='postgres://postgres@127.0.0.1:55432/postgres' \
+AUTOMAINTAINER_REFERENCE_PYTHON='/absolute/path/to/reference/.venv/bin/python' \
+npm test
+```
+
+The scheduler runs stored mock scenarios up to the implementation approval gate. Claiming a due occurrence persists its pending run and advances its schedule in one transaction. The Node CLI locks the pending run while committing the mock stage, so an interrupted transaction leaves that stage available for a later tick.

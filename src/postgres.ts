@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto";
 import postgres from "postgres";
 
-import type { MaintenanceSchedule } from "./domain.js";
+import type { MaintenanceSchedule, Scenario, WorkflowSnapshot, WorkflowState } from "./domain.js";
 import { migrations } from "./migrations.js";
+import { scenarioFromJson } from "./scenario.js";
+
+type Sql = ReturnType<typeof postgres>;
 
 type ScheduleRow = Pick<MaintenanceSchedule, "next_due_at" | "enabled"> & {
   configuration: Omit<MaintenanceSchedule, "next_due_at" | "enabled">;
@@ -21,6 +25,7 @@ export async function withPostgres<T>(
     });
     return await operation(sql);
   } catch (error) {
+    if (error instanceof RecordNotFound) throw error;
     const status = error instanceof Error && error.name === "PostgresError" && "code" in error
       ? ` (${error.code})`
       : "";
@@ -64,4 +69,145 @@ export async function listSchedules(
     next_due_at: next_due_at.replace(".000000", ""),
     enabled,
   }));
+}
+
+export class RecordNotFound extends Error {}
+
+export async function addSchedule(sql: Sql, schedule: MaintenanceSchedule): Promise<void> {
+  const { id, next_due_at, enabled, ...fields } = schedule;
+  await sql`
+    INSERT INTO maintenance_schedules (id, configuration, next_due_at, enabled)
+    VALUES (${id}, ${JSON.stringify({ id, ...fields })}::text::jsonb, ${next_due_at}::text::timestamptz, ${enabled})
+  `;
+}
+
+export async function enableSchedule(sql: Sql, id: string, enabled: boolean): Promise<void> {
+  const updated = await sql`UPDATE maintenance_schedules SET enabled = ${enabled} WHERE id = ${id}`;
+  if (updated.count !== 1) throw new RecordNotFound("Maintenance schedule does not exist");
+}
+
+export async function loadRun(sql: Sql, id: string): Promise<WorkflowSnapshot> {
+  const [row] = await sql<{ snapshot: WorkflowSnapshot }[]>`
+    SELECT snapshot FROM maintenance_runs WHERE id = ${id}
+  `;
+  if (!row) throw new RecordNotFound("Workflow run does not exist");
+  return row.snapshot;
+}
+
+function pendingSnapshot(schedule: ScheduleRow["configuration"], now: string): WorkflowSnapshot {
+  const { repository, objective, scenario } = schedule;
+  const task = { id: randomUUID(), repository_id: repository.id, objective, created_at: now };
+  return {
+    repository, task, simulation: scenario.simulation,
+    run: { id: randomUUID(), task_id: task.id, state: "pending", created_at: new Date().toISOString() },
+    plan: null, transitions: [], attempts: [], approvals: [],
+    resume_state: null, active: false, limits: { timeout_seconds: 60, max_context_bytes: 65536 },
+    max_attempts: 2, worktree: null, review: null, live: false, failure: null,
+  };
+}
+
+function advanceSimulation(snapshot: WorkflowSnapshot, scenario: Scenario): number {
+  const transition = (current: WorkflowState) => {
+    snapshot.transitions.push({
+      previous: snapshot.run.state, current, occurred_at: new Date().toISOString(),
+    });
+    snapshot.run.state = current;
+  };
+  let checkpoints = 2; // The reference checkpoints stage entry and exit.
+  for (const [state, role] of [["scanning", "scanner"], ["planning", "planner"]] as const) {
+    transition(state);
+    checkpoints++;
+    const context = role === "scanner"
+      ? { objective: snapshot.task.objective }
+      : { objective: snapshot.task.objective, findings: scenario.scanner.findings };
+    if (Buffer.byteLength(JSON.stringify(context)) > snapshot.limits.max_context_bytes) {
+      snapshot.failure = `Execution stopped during ${state}. Inspect the attempt history.`;
+      transition("failed");
+      return checkpoints + 1;
+    }
+    const started_at = new Date().toISOString();
+    snapshot.attempts.push({
+      execution: {
+        id: randomUUID(), run_id: snapshot.run.id, role, attempt: 1, status: "succeeded",
+        started_at, finished_at: new Date().toISOString(),
+      },
+      events: [], output_json: JSON.stringify(scenario[role]), error: null,
+    });
+    checkpoints += 2;
+  }
+  snapshot.plan = scenario.planner;
+  transition("awaiting_implementation_approval");
+  return checkpoints + 1;
+}
+
+export async function runDue(sql: Sql, limit: number): Promise<WorkflowSnapshot["run"][]> {
+  const now = new Date().toISOString();
+  const ids = await sql.begin(async (transaction) => {
+    const pending = await transaction<{ run_id: string }[]>`
+      SELECT occurrence.run_id FROM maintenance_occurrences AS occurrence
+      JOIN maintenance_runs AS run ON run.id = occurrence.run_id
+      WHERE run.snapshot->'run'->>'state' = 'pending'
+      AND run.snapshot->'active' = 'false'::jsonb
+      ORDER BY occurrence.due_at, occurrence.run_id LIMIT ${limit}
+    `;
+    const due = await transaction<{ id: string; configuration: ScheduleRow["configuration"] }[]>`
+      SELECT id, configuration FROM maintenance_schedules
+      WHERE enabled AND next_due_at <= ${now}::text::timestamptz
+      ORDER BY next_due_at, id LIMIT ${limit - pending.length} FOR UPDATE SKIP LOCKED
+    `;
+    for (const { id, configuration } of due) {
+      const snapshot = pendingSnapshot(configuration, now);
+      const { repository, task, run } = snapshot;
+      await transaction`
+        INSERT INTO maintenance_repositories (id, data)
+        VALUES (${repository.id}, ${JSON.stringify(repository)}::text::jsonb) ON CONFLICT DO NOTHING
+      `;
+      await transaction`
+        INSERT INTO maintenance_tasks (id, repository_id, data)
+        VALUES (${task.id}, ${repository.id}, ${JSON.stringify(task)}::text::jsonb)
+      `;
+      await transaction`
+        INSERT INTO maintenance_runs (id, task_id, revision, snapshot)
+        VALUES (${run.id}, ${task.id}, 0, ${JSON.stringify(snapshot)}::text::jsonb)
+      `;
+      await transaction`
+        INSERT INTO maintenance_occurrences (schedule_id, due_at, run_id)
+        SELECT id, next_due_at, ${run.id} FROM maintenance_schedules WHERE id = ${id}
+      `;
+      const interval = configuration.interval_seconds;
+      await transaction`
+        UPDATE maintenance_schedules
+        SET next_due_at = next_due_at + make_interval(secs => ${interval}::int) *
+          (floor(EXTRACT(EPOCH FROM (${now}::text::timestamptz - next_due_at)) / ${interval}::int) + 1)
+        WHERE id = ${id}
+      `;
+      pending.push({ run_id: run.id });
+    }
+    return pending.map(({ run_id }) => run_id);
+  });
+
+  const outcomes: WorkflowSnapshot["run"][] = [];
+  for (const id of ids) {
+    const run = await sql.begin(async (transaction) => {
+      // The mock stage has no external effects. Lock its pending row and save the complete stage atomically.
+      const [row] = await transaction<{ snapshot: WorkflowSnapshot; scenario: Scenario }[]>`
+        SELECT run.snapshot, schedule.configuration->'scenario' AS scenario
+        FROM maintenance_runs AS run
+        JOIN maintenance_occurrences AS occurrence ON occurrence.run_id = run.id
+        JOIN maintenance_schedules AS schedule ON schedule.id = occurrence.schedule_id
+        WHERE run.id = ${id} AND run.snapshot->'run'->>'state' = 'pending'
+        AND run.snapshot->'active' = 'false'::jsonb
+        FOR UPDATE OF run SKIP LOCKED
+      `;
+      if (!row) return undefined;
+      const checkpoints = advanceSimulation(row.snapshot, scenarioFromJson(JSON.stringify(row.scenario)));
+      await transaction`
+        UPDATE maintenance_runs SET revision = revision + ${checkpoints}, snapshot = ${JSON.stringify(row.snapshot)}::text::jsonb
+        WHERE id = ${id}
+      `;
+      return row.snapshot.run;
+    });
+    if (run) outcomes.push(run);
+  }
+  return outcomes;
 }

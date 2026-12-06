@@ -43,7 +43,7 @@ interface ReportedFinding {
   evidence: { file: string; line: number; observation: string };
 }
 
-interface Scenario {
+export interface Scenario {
   simulation: Simulation;
   scanner: { findings: ReportedFinding[] };
   planner: Plan;
