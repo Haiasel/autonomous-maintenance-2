@@ -14,6 +14,16 @@
 body { margin: 0; min-width: 320px; }
 main { width: min(940px, calc(100% - 40px)); margin: 70px auto 100px; }
 header { margin-bottom: 48px; }
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand img { display: block; object-fit: contain; border-radius: 6px; }
+.app-nav { display: flex; gap: 8px; margin: 20px 0; }
+.app-nav button { background: transparent; color: #385e42; }
+.app-nav button[aria-current="page"] { background: #e9eee8; }
+.configuration form { grid-template-columns: 1fr; justify-items: start; gap: 16px; }
+.configuration fieldset { display: grid; gap: 12px; margin: 0; padding: 0; border: 0; }
+.configuration legend { margin-bottom: 12px; font-size: 13px; font-weight: 700; }
+.configuration label { display: flex; align-items: center; gap: 8px; }
+.configuration input[type="checkbox"] { width: auto; margin: 0; accent-color: #385e42; }
 .eyebrow { color: #56715c; font-size: 11px; font-weight: 700; letter-spacing: .14em; }
 h1, h2, h3, p { margin-top: 0; }
 h1 { margin: 10px 0 8px; font: 54px/1.05 "DM Serif Display", Georgia, serif; letter-spacing: -.03em; }
@@ -53,4 +63,20 @@ button:disabled { opacity: .6; cursor: wait; }
   .task time { grid-column: 1; grid-row: 2; }
   .status { grid-column: 2; grid-row: 1; min-width: 0; }
   .task button { grid-column: 2; grid-row: 2; justify-self: end; }
+}
+
+.agent-log { grid-column: 1 / -1; min-width: 0; }
+.agent-log summary { cursor: pointer; font-weight: 600; }
+.agent-log pre {
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #222b24;
+  color: #eef4ed;
+  border-radius: 6px;
+  padding: 12px;
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
 }

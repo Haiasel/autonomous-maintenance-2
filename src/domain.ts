@@ -90,6 +90,13 @@ interface Approval {
   review_digest: string | null;
 }
 
+export const harnesses = ["codex", "claude"] as const;
+export type Harness = typeof harnesses[number];
+export const defaultHarness: Harness = "codex";
+
+export const optionalAgents = ["tester", "security", "reviewer", "test_coverage"] as const;
+export type OptionalAgent = typeof optionalAgents[number];
+
 export interface WorkflowSnapshot {
   repository: Repository;
   task: Task;
@@ -104,7 +111,9 @@ export interface WorkflowSnapshot {
   limits: { timeout_seconds: number; max_context_bytes: number };
   max_attempts: number;
   worktree: { repository: string; base_commit: string; path: string } | null;
-  review: { diff: string; digest: string; checks: CheckResult[] } | null;
+  review: { diff: string; digest: string; checks: (Omit<CheckResult, "status"> & { status: CheckResult["status"] | "reported" })[]; correctness_review?: string; test_review?: string; security_review?: string } | null;
+  harness?: Harness;
+  optional_agents?: OptionalAgent[];
   live: boolean;
   failure: string | null;
 }

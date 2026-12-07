@@ -12,7 +12,7 @@ const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const shell = process.platform === "win32";
 const runAsync = promisify(execFile);
 const testDsn = process.env.AUTOMAINTAINER_TEST_DSN;
-const migrationNames = [{ name: "0001_workflows.sql" }, { name: "0002_schedules.sql" }];
+const migrationNames = [{ name: "0001_workflows.sql" }, { name: "0002_schedules.sql" }, { name: "0003_configuration.sql" }, { name: "0004_harness.sql" }];
 
 function runNpm(args, cwd, env = process.env) {
   const result = invokeNpm(args, cwd, env);
@@ -65,6 +65,7 @@ async function assertMigrated(sql) {
     ORDER BY tablename
   `;
   assert.deepEqual(tables.map(({ tablename }) => tablename), [
+    "maintenance_configuration",
     "maintenance_migrations",
     "maintenance_occurrences",
     "maintenance_repositories",

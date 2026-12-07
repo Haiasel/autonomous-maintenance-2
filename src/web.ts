@@ -3,11 +3,59 @@ import { readFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 
-import { acceptTask, approveTask, createTask, listTasks, withPostgres } from "./postgres.js";
+import { TaskProgress } from "./progress.js";
+import { harnesses, optionalAgents } from "./domain.js";
+import { acceptTask, approveTask, createTask, getConfiguration, listTasks, migrate, setConfiguration, withPostgres } from "./postgres.js";
 
 export async function startWebServer(dsn: string): Promise<void> {
+  await withPostgres(dsn, migrate);
+  const progress = new TaskProgress();
   const server = createServer(async (request, response) => {
     try {
+      if (request.method === "GET" && request.url === "/api/task-progress") {
+        progress.connect(response);
+        return;
+      }
+      if (request.method === "GET" && request.url === "/api/configuration") {
+        const configuration = await withPostgres(dsn, getConfiguration);
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify(configuration));
+        return;
+      }
+      if (request.method === "PUT" && request.url === "/api/configuration") {
+        let agents: unknown;
+        let requestedHarness: unknown;
+        try {
+          let body = "";
+          for await (const chunk of request) {
+            body += chunk.toString();
+            if (body.length > 1024) break;
+          }
+          if (body.length <= 1024) {
+            const configuration = JSON.parse(body);
+            agents = configuration?.agents;
+            requestedHarness = configuration?.harness;
+          }
+        } catch {
+          agents = undefined;
+        }
+        if (!Array.isArray(agents) || agents.some((agent) => !optionalAgents.some((role) => role === agent))) {
+          response.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+          response.end("Choose valid optional agents.");
+          return;
+        }
+        const harness = harnesses.find((option) => option === requestedHarness);
+        if (requestedHarness !== undefined && !harness) {
+          response.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+          response.end("Choose a supported harness.");
+          return;
+        }
+        const selected = optionalAgents.filter((role) => agents.includes(role));
+        await withPostgres(dsn, (sql) => setConfiguration(sql, selected, harness));
+        response.writeHead(204);
+        response.end();
+        return;
+      }
       if (request.method === "GET" && request.url === "/api/tasks") {
         const tasks = await withPostgres(dsn, listTasks);
         response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -37,14 +85,20 @@ export async function startWebServer(dsn: string): Promise<void> {
       }
       const acceptMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/accept$/i.exec(request.url ?? "");
       if (request.method === "POST" && acceptMatch) {
-        await withPostgres(dsn, (sql) => acceptTask(sql, acceptMatch[1]));
+        const runId = acceptMatch[1].toLowerCase();
+        await progress.track(runId, (report) => withPostgres(dsn, (sql) => acceptTask(sql, runId, report)));
         response.writeHead(204);
         response.end();
         return;
       }
       const approvalMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/approve\/(implementation|final_review)$/i.exec(request.url ?? "");
       if (request.method === "POST" && approvalMatch) {
-        await withPostgres(dsn, (sql) => approveTask(sql, approvalMatch[1], approvalMatch[2] as "implementation" | "final_review"));
+        const runId = approvalMatch[1].toLowerCase();
+        if (approvalMatch[2].toLowerCase() === "implementation") {
+          await progress.track(runId, (report) => withPostgres(dsn, (sql) => approveTask(sql, runId, "implementation", report)));
+        } else {
+          await withPostgres(dsn, (sql) => approveTask(sql, runId, "final_review"));
+        }
         response.writeHead(204);
         response.end();
         return;
@@ -66,6 +120,7 @@ export async function startWebServer(dsn: string): Promise<void> {
       const contentType = extname(path) === ".js" ? "text/javascript; charset=utf-8"
         : extname(path) === ".css" ? "text/css; charset=utf-8"
         : extname(path) === ".html" ? "text/html; charset=utf-8"
+        : extname(path) === ".webp" ? "image/webp"
         : "application/octet-stream";
       response.writeHead(200, { "content-type": contentType });
       response.end(content);

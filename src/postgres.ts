@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import postgres from "postgres";
 
-import type { MaintenanceSchedule, Scenario, WorkflowSnapshot, WorkflowState } from "./domain.js";
+import { defaultHarness, optionalAgents, type Harness, type MaintenanceSchedule, type OptionalAgent, type Scenario, type WorkflowSnapshot, type WorkflowState } from "./domain.js";
+import { runHarness } from "./harness.js";
 import { migrations } from "./migrations.js";
 import { scenarioFromJson } from "./scenario.js";
 
@@ -226,6 +227,24 @@ export interface TaskRow {
   review: WorkflowSnapshot["review"];
 }
 
+export async function getConfiguration(sql: Sql): Promise<{ agents: OptionalAgent[]; harness: Harness }> {
+  const [configuration] = await sql<{ agents: OptionalAgent[]; harness: Harness }[]>`
+    SELECT optional_agents AS agents, harness FROM maintenance_configuration WHERE singleton
+  `;
+  return configuration ?? { agents: [...optionalAgents], harness: defaultHarness };
+}
+
+export async function setConfiguration(sql: Sql, agents: OptionalAgent[], harness?: Harness): Promise<void> {
+  await sql`
+    INSERT INTO maintenance_configuration (singleton, optional_agents, harness)
+    VALUES (true, ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(agents)}::text::jsonb)),
+      ${harness ?? defaultHarness})
+    ON CONFLICT (singleton) DO UPDATE SET
+      optional_agents = EXCLUDED.optional_agents,
+      harness = COALESCE(${harness ?? null}::text, maintenance_configuration.harness)
+  `;
+}
+
 export async function listTasks(sql: Sql): Promise<TaskRow[]> {
   return sql<TaskRow[]>`
     SELECT run.id AS run_id,
@@ -245,6 +264,7 @@ export async function approveTask(
   sql: Sql,
   runId: string,
   gate: "implementation" | "final_review",
+  report: (text: string) => void = () => {},
 ): Promise<void> {
   await sql.begin(async (transaction) => {
     const expectedState = gate === "implementation"
@@ -266,25 +286,49 @@ export async function approveTask(
       decided_at: new Date().toISOString(), rationale: null, review_digest: null,
     });
     if (gate === "implementation") {
+      const agents = snapshot.optional_agents ?? (await getConfiguration(transaction)).agents;
+      const harness = snapshot.harness ?? defaultHarness;
+      snapshot.harness = harness;
+      snapshot.optional_agents = agents;
       const root = snapshot.repository.local_path;
       const worktree = await mkdtemp(join(tmpdir(), "maintenance-worktree-"));
       await rm(worktree, { recursive: true, force: true });
       execFileSync("git", ["-C", root, "worktree", "add", "--detach", worktree, "HEAD"], { stdio: "ignore" });
       snapshot.worktree = { repository: root, base_commit: execFileSync("git", ["-C", worktree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), path: worktree };
       transition("implementing");
-      const diffBefore = await runCodex(worktree, `Implement the approved plan for this objective: ${snapshot.task.objective}. Plan: ${JSON.stringify(snapshot.plan)}. Make the requested changes in this worktree. Do not commit or push.` , true);
-      transition("testing");
-      const testOutput = await runCodex(worktree, "Inspect the project and run its appropriate existing test and build checks. Do not modify files. Report the exact commands and their outcomes.");
-      transition("reviewing");
+      report(`Implementing with ${harness}…`);
+      const diffBefore = await runHarness(harness, worktree, `Implement the approved plan for this objective: ${snapshot.task.objective}. Plan: ${JSON.stringify(snapshot.plan)}. Make the requested changes in this worktree. Do not commit or push.`, report, true);
       const diff = execFileSync("git", ["-C", worktree, "diff", "--"], { encoding: "utf8", maxBuffer: 2_000_000 });
-      const reviewOutput = await runCodex(worktree, `Review this actual diff for correctness and risks. Return concise findings.\n${diff}`);
-      snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "developer", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: diffBefore, changed_files: execFileSync("git", ["-C", worktree, "diff", "--name-only"], { encoding: "utf8" }).trim().split("\n").filter(Boolean) }), error: null });
-      snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "tester", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: testOutput, failures: [] }), error: null });
-      snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "reviewer", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ verdict: "acceptable", feedback: reviewOutput }), error: null });
       const digest = createHash("sha256").update(diff).digest("hex");
-      snapshot.review = { diff, digest, checks: [{ name: "Project tests and build", status: "passed", output: testOutput }] };
+      snapshot.review = { diff, digest, checks: [] };
+
+      if (agents.includes("tester") && harness === "claude") {
+        transition("testing");
+        snapshot.review.checks.push({ name: "Project tests and build", status: "skipped", output: "Claude Code uses file tools only and cannot run shell commands." });
+      } else if (agents.includes("tester")) {
+        report("Running project tests and build…");
+        transition("testing");
+        const testOutput = await runHarness(harness, worktree, "Inspect the project and run its appropriate existing test and build checks. Do not modify files. Report the exact commands and their outcomes.", report);
+        snapshot.review.checks.push({ name: "Project tests and build", status: "reported", output: testOutput });
+        snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "tester", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: testOutput, failures: [] }), error: null });
+      }
+      if (agents.some((agent) => agent !== "tester")) transition("reviewing");
+      if (agents.includes("security")) {
+        report("Reviewing security…");
+        snapshot.review.security_review = await runHarness(harness, worktree, "Review the local changes against HEAD, including new files, for security regressions. Use read-only source inspection. Report findings with severity, file and line, impact, and defensive remediation. State any limits of the review. Do not modify files, create exploits, or probe running services.\n" + diff, report);
+      }
+      if (agents.includes("reviewer")) {
+        report("Reviewing correctness…");
+        const reviewOutput = await runHarness(harness, worktree, `Review this actual diff and any new files for correctness and risks. Return concise findings.\n${diff}`, report);
+        snapshot.review.correctness_review = reviewOutput;
+        snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "reviewer", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ feedback: reviewOutput }), error: null });
+      }
+      if (agents.includes("test_coverage")) {
+        report("Reviewing test coverage…");
+        snapshot.review.test_review = await runHarness(harness, worktree, `Independently review test coverage for the changes in this worktree, including new files. Review the existing tests and prior check output. Run focused existing tests if needed. Report regressions, missing coverage with suggested test cases, and commands you ran. Do not modify files.\n\nPrior check output:\n${snapshot.review.checks[0]?.output ?? "The separate tests and build agent was disabled."}`, report);
+      }
+      snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "developer", attempt: 1, status: "succeeded", started_at: new Date().toISOString(), finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: diffBefore, changed_files: execFileSync("git", ["-C", worktree, "diff", "--name-only"], { encoding: "utf8" }).trim().split("\n").filter(Boolean) }), error: null });
       transition("awaiting_approval");
-      void diffBefore;
     } else {
       transition("completed");
     }
@@ -325,7 +369,7 @@ export async function createTask(sql: Sql, objective: string, repositoryPath: st
   return run.id;
 }
 
-export async function acceptTask(sql: Sql, runId: string): Promise<void> {
+export async function acceptTask(sql: Sql, runId: string, report: (text: string) => void = () => {}): Promise<void> {
   await sql.begin(async (transaction) => {
     const [row] = await transaction<{ snapshot: WorkflowSnapshot }[]>`
       SELECT snapshot FROM maintenance_runs
@@ -335,8 +379,12 @@ export async function acceptTask(sql: Sql, runId: string): Promise<void> {
     `;
     if (!row) throw new Error("Task is no longer pending");
     const snapshot = row.snapshot;
+    const { agents, harness } = await getConfiguration(transaction);
+    snapshot.optional_agents = agents;
+    snapshot.harness = harness;
     const started = new Date().toISOString();
-    const output = await runCodex(snapshot.repository.local_path, `Inspect this repository read-only. Analyze the task and produce a concrete implementation plan. Objective: ${snapshot.task.objective}. Respond with a short summary and numbered steps.`);
+    report(`Planning with ${harness}…`);
+    const output = await runHarness(harness, snapshot.repository.local_path, `Inspect this repository read-only. Analyze the task and produce a concrete implementation plan. Objective: ${snapshot.task.objective}. Respond with a short summary and numbered steps.`, report);
     snapshot.transitions.push({ previous: snapshot.run.state, current: "scanning", occurred_at: started });
     snapshot.transitions.push({ previous: "scanning", current: "planning", occurred_at: new Date().toISOString() });
     snapshot.transitions.push({ previous: "planning", current: "awaiting_implementation_approval", occurred_at: new Date().toISOString() });
@@ -349,17 +397,5 @@ export async function acceptTask(sql: Sql, runId: string): Promise<void> {
         snapshot = ${JSON.stringify(snapshot)}::text::jsonb
       WHERE id = ${runId}
     `;
-  });
-}
-
-function runCodex(cwd: string, prompt: string, writable = false): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const args = ["exec", "--ignore-user-config", "--ephemeral", `--sandbox=${writable ? "workspace-write" : "read-only"}`, "-"];
-    const child = execFileSync;
-    try {
-      resolve(child("codex", args, { cwd, input: prompt, encoding: "utf8", timeout: 600_000, maxBuffer: 2_000_000 }));
-    } catch (error) {
-      reject(error);
-    }
   });
 }

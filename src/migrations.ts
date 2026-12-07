@@ -45,4 +45,23 @@ CREATE TABLE maintenance_occurrences (
 );
     `,
   },
+  {
+    name: "0003_configuration.sql",
+    sql: `
+CREATE TABLE maintenance_configuration (
+    singleton boolean PRIMARY KEY CHECK (singleton),
+    optional_agents text[] NOT NULL CHECK (
+        optional_agents <@ ARRAY['tester', 'security', 'reviewer', 'test_coverage']::text[]
+    )
+);
+    `,
+  },
+  {
+    name: "0004_harness.sql",
+    sql: `
+ALTER TABLE maintenance_configuration
+    ADD COLUMN harness text NOT NULL DEFAULT 'codex'
+    CHECK (harness IN ('codex', 'claude'));
+    `,
+  },
 ] as const;
