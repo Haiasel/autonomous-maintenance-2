@@ -1,4 +1,4 @@
-import type { WorkflowSnapshot } from "./domain.js";
+import type { WorkflowSnapshot } from "../types/domain.js";
 
 const sections = {
   scanner: "Findings",

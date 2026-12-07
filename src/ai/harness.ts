@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
 
-import type { Harness } from "./domain.js";
+import type { Harness } from "../config/agents.js";
 
 const maxRecordLength = 2_000_000;
 

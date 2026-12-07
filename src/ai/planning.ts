@@ -1,7 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { Plan, StructuredPlan } from "./domain.js";
+import type { Plan, StructuredPlan } from "../types/domain.js";
 
 export function planningPrompt(objective: string): string {
   return `Inspect the current repository read-only and propose an implementation plan for human approval.

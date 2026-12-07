@@ -141,7 +141,7 @@ test("builds the TypeScript entry point from scratch", async (t) => {
       { files: [{ path: "client/src/main.tsx", status: "modified" }] },
     ].map((patch) => ({ ...structuredPlan, steps: [{ ...structuredPlan.steps[0], ...patch }] })),
   ].map((plan) => JSON.stringify(plan, null, 2));
-  const { decodePlan, planningPrompt } = await import(join(project, "dist/planning.js"));
+  const { decodePlan, planningPrompt } = await import(join(project, "dist/ai/planning.js"));
 
   await t.test("decodes a structured plan in order and preserves invalid responses verbatim", async () => {
     const json = JSON.stringify(structuredPlan);
@@ -152,7 +152,7 @@ test("builds the TypeScript entry point from scratch", async (t) => {
     }
   });
 
-  const { runHarness } = await import(join(project, "dist/harness.js"));
+  const { runHarness } = await import(join(project, "dist/ai/harness.js"));
   const fakeBin = join(project, "fake-bin");
   mkdirSync(fakeBin);
   for (const [command, requiredFlags] of [
@@ -207,7 +207,10 @@ process.stdin.on("end", () => {
 
   await t.test("saves live plans at the approval gate and reads a previously saved text plan", { skip: skip || shell }, async (t) => {
     await withPlannerEnvironment(t, async () => withDatabase(async (sql) => {
-      const { acceptTask, createTask, listTasks, loadRun, migrate, setConfiguration } = await import(join(project, "dist/postgres.js"));
+      const { acceptTask, createTask, listTasks } = await import(join(project, "dist/services/tasks.js"));
+      const { loadRun } = await import(join(project, "dist/services/schedules.js"));
+      const { migrate } = await import(join(project, "dist/database/postgres.js"));
+      const { setConfiguration } = await import(join(project, "dist/config/settings.js"));
       await migrate(sql);
       for (const [harness, output, plan] of [
         ["codex", JSON.stringify(structuredPlan), structuredPlan],

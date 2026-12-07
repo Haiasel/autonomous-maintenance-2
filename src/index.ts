@@ -4,11 +4,12 @@ import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 
-import { help } from "./help.js";
-import { addSchedule, enableSchedule, listSchedules, loadRun, migrate, runDue, withPostgres } from "./postgres.js";
-import { renderReport } from "./reporting.js";
-import { scenarioFromJson } from "./scenario.js";
-import { startWebServer } from "./web.js";
+import { help } from "./cli/help.js";
+import { migrate, withPostgres } from "./database/postgres.js";
+import { addSchedule, enableSchedule, listSchedules, loadRun, runDue } from "./services/schedules.js";
+import { renderReport } from "./services/reporting.js";
+import { scenarioFromJson } from "./services/scenario.js";
+import { startWebServer } from "./http/server.js";
 
 type Command = Exclude<keyof typeof help, "">;
 

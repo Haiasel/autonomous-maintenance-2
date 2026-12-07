@@ -1,3 +1,5 @@
+import type { Harness, OptionalAgent } from "../config/agents.js";
+
 export type WorkflowState =
   | "pending" | "scanning" | "planning" | "awaiting_implementation_approval"
   | "implementing" | "testing" | "reviewing" | "awaiting_approval"
@@ -103,13 +105,6 @@ interface Approval {
   review_digest: string | null;
 }
 
-export const harnesses = ["codex", "claude"] as const;
-export type Harness = typeof harnesses[number];
-export const defaultHarness: Harness = "codex";
-
-export const optionalAgents = ["tester", "security", "reviewer", "test_coverage"] as const;
-export type OptionalAgent = typeof optionalAgents[number];
-
 export interface WorkflowSnapshot {
   repository: Repository;
   task: Task;
@@ -129,4 +124,14 @@ export interface WorkflowSnapshot {
   optional_agents?: OptionalAgent[];
   live: boolean;
   failure: string | null;
+}
+
+export interface TaskRow {
+  run_id: string;
+  objective: string;
+  state: string;
+  created_at: string;
+  plan: WorkflowSnapshot["plan"];
+  simulation: WorkflowSnapshot["simulation"];
+  review: WorkflowSnapshot["review"];
 }

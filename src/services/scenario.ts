@@ -1,4 +1,4 @@
-import type { Scenario } from "./domain.js";
+import type { Scenario } from "../types/domain.js";
 
 const summary = "No changes in the default simulation.";
 const defaults: Scenario = {

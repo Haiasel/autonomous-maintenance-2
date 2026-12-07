@@ -4,8 +4,10 @@ import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 
 import { TaskProgress } from "./progress.js";
-import { harnesses, optionalAgents } from "./domain.js";
-import { acceptTask, approveTask, createTask, getConfiguration, listTasks, migrate, setConfiguration, withPostgres } from "./postgres.js";
+import { harnesses, optionalAgents } from "../config/agents.js";
+import { getConfiguration, setConfiguration } from "../config/settings.js";
+import { migrate, withPostgres } from "../database/postgres.js";
+import { acceptTask, approveTask, createTask, listTasks } from "../services/tasks.js";
 
 export async function startWebServer(dsn: string): Promise<void> {
   await withPostgres(dsn, migrate);
