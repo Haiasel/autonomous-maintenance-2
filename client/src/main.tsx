@@ -266,8 +266,9 @@ function App() {
 
       <main>
         <div className="page-heading">
-          <h1>{page === "tasks" ? "Tasks" : "Configuration"}</h1>
-          {page === "tasks" && <p>Give an agent a task and follow its progress.</p>}
+          {page === "tasks"
+            ? <p>Give an agent a task and follow its progress.</p>
+            : <h1>Configuration</h1>}
         </div>
         {page === "configuration" ? <Configuration /> : (
           <>
