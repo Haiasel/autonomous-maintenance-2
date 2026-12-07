@@ -22,10 +22,23 @@ export interface WorkflowRun {
   created_at: string;
 }
 
-interface Plan {
+interface LegacyPlan {
   summary: string;
   steps: { change: string; files: string[]; verification: string }[];
 }
+
+export interface StructuredPlan {
+  summary: string;
+  steps: {
+    change: string;
+    files: { path: string; status: "existing" | "new" }[];
+    verification: string;
+  }[];
+  assumptions: string[];
+  open_questions: string[];
+}
+
+export type Plan = LegacyPlan | StructuredPlan;
 
 interface CheckResult {
   name: string;
@@ -46,7 +59,7 @@ interface ReportedFinding {
 export interface Scenario {
   simulation: Simulation;
   scanner: { findings: ReportedFinding[] };
-  planner: Plan;
+  planner: LegacyPlan;
   developer: { summary: string; changed_files: string[] };
   tester: { summary: string; failures: string[] };
   reviewer: { verdict: "acceptable" | "changes_requested"; feedback: ReportedFinding[] };

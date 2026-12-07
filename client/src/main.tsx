@@ -7,7 +7,12 @@ type Task = {
   objective: string;
   state: string;
   created_at: string;
-  plan: { summary: string; steps: { change: string; files: string[]; verification: string }[] } | null;
+  plan: {
+    summary: string;
+    steps: { change: string; files: (string | { path: string; status: "existing" | "new" })[]; verification: string }[];
+    assumptions?: string[];
+    open_questions?: string[];
+  } | null;
   simulation: { diff: string; checks: { name: string; status: string; output: string }[] };
   review: { diff: string; digest: string; checks: { name: string; status: string; output: string }[]; correctness_review?: string; test_review?: string; security_review?: string } | null;
 };
@@ -68,12 +73,12 @@ function Configuration() {
   }
 
   return (
-    <section className="configuration">
-      <h2>Workflow settings</h2>
-      <p>Your selection applies when a task starts planning. Planning and implementation are required.</p>
+    <section className="panel configuration" aria-labelledby="workflow-heading">
+      <h2 id="workflow-heading">Workflow settings</h2>
+      <p className="muted">Your selection applies when a task starts planning. Planning and implementation are required.</p>
       {agents === null ? (!error && <p role="status">Loading configuration…</p>) : (
         <form onSubmit={save}>
-          <label>
+          <label className="harness-field">
             Harness
             <select value={harness} disabled={saving} onChange={(event) => {
               setHarness(event.target.value === "claude" ? "claude" : "codex");
@@ -83,11 +88,11 @@ function Configuration() {
               <option value="claude">Claude Code</option>
             </select>
           </label>
-          {harness === "claude" && <p>Claude Code requires the Claude CLI on the server. It uses file tools, so shell-based tests and builds are skipped.</p>}
+          {harness === "claude" && <p className="muted">Claude Code requires the Claude CLI on the server. It uses file tools, so shell-based tests and builds are skipped.</p>}
           <fieldset disabled={saving}>
             <legend>Optional agents</legend>
             {optionalAgents.map(([id, label]) => (
-              <label key={id}>
+              <label className="agent-choice" key={id}>
                 <input type="checkbox" checked={agents.includes(id)} onChange={(event) => {
                   setAgents(event.target.checked ? [...agents, id] : agents.filter((agent) => agent !== id));
                   setSaved(false);
@@ -96,11 +101,14 @@ function Configuration() {
               </label>
             ))}
           </fieldset>
-          <button disabled={saving}>{saving ? "Saving…" : "Save configuration"}</button>
+          <div className="form-actions">
+            <button disabled={saving}>{saving ? "Saving…" : "Save configuration"}</button>
+            {saved && <p className="feedback" role="status">Configuration saved.</p>}
+            {error && <p className="feedback error" role="alert">{error}</p>}
+          </div>
         </form>
       )}
-      {saved && <p role="status">Configuration saved.</p>}
-      {error && <p className="error" role="alert">{error}</p>}
+      {agents === null && error && <p className="feedback error" role="alert">{error}</p>}
     </section>
   );
 }
@@ -142,28 +150,41 @@ function App() {
   const [page, setPage] = useState<"tasks" | "configuration">("tasks");
   const [logs, setLogs] = useState<Record<string, RunLog>>({});
   const [connected, setConnected] = useState(false);
-  const [tasks, setTasks] = useState<Task[]>([]);
+  const [tasks, setTasks] = useState<Task[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [submission, setSubmission] = useState<{ message: string; error?: boolean } | null>(null);
+  const [actionError, setActionError] = useState<{ runId: string; message: string } | null>(null);
+  const refreshVersion = useRef(0);
+  const appliedRefresh = useRef(0);
   const [objective, setObjective] = useState("");
   const [repository, setRepository] = useState(".");
-  const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [accepting, setAccepting] = useState<string | null>(null);
 
   async function refresh() {
+    const version = ++refreshVersion.current;
     try {
       const response = await fetch("/api/tasks");
       if (!response.ok) throw new Error(await response.text());
-      setTasks(await response.json() as Task[]);
-      setError("");
+      const runs = await response.json() as Task[];
+      if (version <= appliedRefresh.current) return;
+      appliedRefresh.current = version;
+      setTasks(runs);
+      setLoadError("");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load tasks");
+      if (version <= appliedRefresh.current) return;
+      appliedRefresh.current = version;
+      setLoadError(reason instanceof Error ? reason.message : "Could not load tasks");
     }
   }
 
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => void refresh(), 5000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      appliedRefresh.current = refreshVersion.current;
+    };
   }, []);
 
   useEffect(() => {
@@ -196,7 +217,7 @@ function App() {
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSubmitting(true);
-    setError("");
+    setSubmission(null);
     try {
       const response = await fetch("/api/tasks", {
         method: "POST",
@@ -205,150 +226,213 @@ function App() {
       });
       if (!response.ok) throw new Error(await response.text());
       setObjective("");
+      setSubmission({ message: "Task added." });
       await refresh();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not create task");
+      setSubmission({ message: reason instanceof Error ? reason.message : "Could not create task", error: true });
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function accept(runId: string) {
+  async function advance(runId: string, action: string) {
     setAccepting(runId);
-    setError("");
+    setActionError(null);
     try {
-      const response = await fetch(`/api/tasks/${runId}/accept`, { method: "POST" });
+      const response = await fetch(`/api/tasks/${runId}/${action}`, { method: "POST" });
       if (!response.ok) throw new Error(await response.text());
       await refresh();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not accept task");
-    } finally {
-      setAccepting(null);
-    }
-  }
-
-  async function approve(runId: string, gate: "implementation" | "final_review") {
-    setAccepting(runId);
-    setError("");
-    try {
-      const response = await fetch(`/api/tasks/${runId}/approve/${gate}`, { method: "POST" });
-      if (!response.ok) throw new Error(await response.text());
-      await refresh();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not approve task");
+      setActionError({ runId, message: reason instanceof Error ? reason.message : "Could not update run" });
     } finally {
       setAccepting(null);
     }
   }
 
   return (
-    <main>
-      <header>
-        <div className="brand">
-          <img src="/secret-agent.webp" alt="" width="48" height="48" />
-          <span className="eyebrow">AUTONOMOUS MAINTENANCE</span>
+    <>
+      <header className="site-header">
+        <div className="header-inner">
+          <div className="brand">
+            <img src="/secret-agent.webp" alt="" width="36" height="36" />
+            <span>007</span>
+          </div>
+          <nav className="app-nav" aria-label="App sections">
+            <button type="button" aria-current={page === "tasks" ? "page" : undefined} onClick={() => setPage("tasks")}>Tasks</button>
+            <button type="button" aria-current={page === "configuration" ? "page" : undefined} onClick={() => setPage("configuration")}>Configuration</button>
+          </nav>
         </div>
-        <nav className="app-nav" aria-label="App sections">
-          <button type="button" aria-current={page === "tasks" ? "page" : undefined} onClick={() => setPage("tasks")}>Tasks</button>
-          <button type="button" aria-current={page === "configuration" ? "page" : undefined} onClick={() => setPage("configuration")}>Configuration</button>
-        </nav>
-        <h1>{page === "tasks" ? "Tasks" : "Configuration"}</h1>
-        {page === "tasks" && <p>Queue a maintenance run and follow its progress.</p>}
       </header>
 
-      {page === "configuration" ? <Configuration /> : <>
-      <section className="new-task">
-        <h2>New task</h2>
-        <form onSubmit={submit}>
-          <label>
-            Objective
-            <input
-              required
-              maxLength={2000}
-              value={objective}
-              onChange={(event) => setObjective(event.target.value)}
-              placeholder="What should the maintenance run do?"
-            />
-          </label>
-          <label>
-            Repository path
-            <input
-              required
-              value={repository}
-              onChange={(event) => setRepository(event.target.value)}
-              placeholder="/path/to/repository"
-            />
-          </label>
-          <button disabled={submitting}>{submitting ? "Adding…" : "Add task"}</button>
-        </form>
-        {error && <p className="error" role="alert">{error}</p>}
-      </section>
-
-      <section className="task-section">
-        <div className="section-heading">
-          <h2>Recent runs</h2>
-          <span>{tasks.length}</span>
+      <main>
+        <div className="page-heading">
+          <h1>{page === "tasks" ? "Tasks" : "Configuration"}</h1>
+          {page === "tasks" && <p>Give an agent a task and follow its progress.</p>}
         </div>
-        {tasks.length ? (
-          <div className="task-list">
-            {tasks.map((task) => (
-              <article className="task" key={task.run_id}>
-                <div className="task-copy">
-                  <h3>{task.objective}</h3>
-                  <code>{task.run_id}</code>
+        {page === "configuration" ? <Configuration /> : (
+          <>
+            <section className="panel new-task" aria-labelledby="new-task-heading">
+              <h2 id="new-task-heading">New task</h2>
+              <form onSubmit={submit}>
+                <label>
+                  Objective
+                  <textarea
+                    required
+                    rows={3}
+                    maxLength={2000}
+                    readOnly={submitting}
+                    value={objective}
+                    onChange={(event) => {
+                      setObjective(event.target.value);
+                      setSubmission(null);
+                    }}
+                    placeholder="What should the agent do?"
+                  />
+                </label>
+                <label>
+                  Repository path
+                  <input
+                    required
+                    readOnly={submitting}
+                    value={repository}
+                    onChange={(event) => {
+                      setRepository(event.target.value);
+                      setSubmission(null);
+                    }}
+                    placeholder="/path/to/repository"
+                  />
+                </label>
+                <div className="form-actions">
+                  <button disabled={submitting}>{submitting ? "Adding…" : "Add task"}</button>
+                  {submission && (
+                    <p className={submission.error ? "feedback error" : "feedback"} role={submission.error ? "alert" : "status"}>
+                      {submission.message}
+                    </p>
+                  )}
                 </div>
-                <time dateTime={task.created_at}>
-                  {new Date(task.created_at).toLocaleString()}
-                </time>
-                <span className={`status status-${task.state}`}>
-                  {task.state.replaceAll("_", " ")}
-                </span>
-                {(task.state === "pending" || task.state === "awaiting_implementation_approval" || task.state === "awaiting_approval") && (
-                  <button
-                    disabled={accepting !== null || logs[task.run_id]?.active}
-                    onClick={() => void (task.state === "pending"
-                      ? accept(task.run_id)
-                      : approve(task.run_id, task.state === "awaiting_implementation_approval" ? "implementation" : "final_review"))}
-                  >
-                    {accepting === task.run_id || logs[task.run_id]?.active ? "Working…" : task.state === "pending" ? "Accept"
-                      : task.state === "awaiting_implementation_approval" ? "Approve plan" : "Approve completion"}
-                  </button>
-                )}
-                {logs[task.run_id] && <AgentLog log={logs[task.run_id]} connected={connected} />}
-                {(task.state === "awaiting_implementation_approval" || task.state === "awaiting_approval") && (
-                  <details className="run-details">
-                    <summary>Review</summary>
-                    {task.plan && <p><strong>Plan</strong> {task.plan.summary}</p>}
-                    {task.plan?.steps.map((step, index) => (
-                      <p key={index}>{step.change} Files: {step.files.join(", ") || "None"}. Verify: {step.verification}</p>
-                    ))}
-                    {task.state === "awaiting_approval" && <>
-                      <p><strong>Worktree diff</strong><pre>{task.review?.diff}</pre></p>
-                      {task.review?.checks.map((check) => <p key={check.name}>{check.name}: {check.status}. {check.output}</p>)}
-                      {task.review?.test_review && <section>
-                        <h4>Test coverage review</h4>
-                        <p style={{ whiteSpace: "pre-wrap" }}>{task.review.test_review}</p>
-                      </section>}
-                      {task.review?.security_review && <section>
-                        <h4>Security review</h4>
-                        <p style={{ whiteSpace: "pre-wrap" }}>{task.review.security_review}</p>
-                      </section>}
-                      {task.review?.correctness_review && <section>
-                        <h4>Correctness review</h4>
-                        <p style={{ whiteSpace: "pre-wrap" }}>{task.review.correctness_review}</p>
-                      </section>}
-                    </>}
-                  </details>
-                )}
-              </article>
-            ))}
-          </div>
-        ) : (
-          <div className="empty">No tasks yet. Add one above to get started.</div>
+              </form>
+            </section>
+
+            <section className="task-section" aria-labelledby="recent-runs-heading">
+              <div className="section-heading">
+                <h2 id="recent-runs-heading">Recent runs</h2>
+                {tasks && <span className="count">{tasks.length}</span>}
+              </div>
+              {loadError && <p className="list-state error" role="alert">Could not load recent runs. {loadError}</p>}
+              {tasks === null && !loadError && <p className="list-state" role="status">Loading recent runs…</p>}
+              {tasks?.length === 0 && !loadError && <p className="list-state empty">No runs yet. Add a task to get started.</p>}
+              <div className="task-list">
+                {tasks?.map((task) => {
+                  const action = runActions[task.state];
+                  const log = logs[task.run_id];
+                  const working = accepting === task.run_id || log?.active;
+                  return (
+                    <article className="panel task" key={task.run_id}>
+                      <div className="task-copy">
+                        <h3>{task.objective}</h3>
+                        <div className="task-meta">
+                          <time dateTime={task.created_at}>{new Date(task.created_at).toLocaleString()}</time>
+                          <code>{task.run_id}</code>
+                        </div>
+                      </div>
+                      <div className="task-actions">
+                        <span className={`status status-${task.state}`}>
+                          {working ? "Working…" : (statusLabels[task.state] ?? task.state.replaceAll("_", " "))}
+                        </span>
+                        {action && (
+                          <button
+                            className="review-button"
+                            disabled={accepting !== null || log?.active}
+                            onClick={() => void advance(task.run_id, action.path)}
+                          >
+                            {action.label}
+                          </button>
+                        )}
+                      </div>
+                      {actionError?.runId === task.run_id && <p className="feedback error" role="alert">{actionError.message}</p>}
+                      {(task.plan || task.review || log) && (
+                        <div className="task-details">
+                          {(task.plan || task.review) && <RunReview plan={task.plan} review={task.review} />}
+                          {log && <AgentLog log={log} connected={connected} />}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          </>
         )}
-      </section>
-      </>}
-    </main>
+      </main>
+    </>
+  );
+}
+
+const runActions: Record<string, { label: string; path: string } | undefined> = {
+  pending: { label: "Accept", path: "accept" },
+  awaiting_implementation_approval: { label: "Approve plan", path: "approve/implementation" },
+  awaiting_approval: { label: "Approve completion", path: "approve/final_review" },
+};
+
+const statusLabels: Record<string, string | undefined> = {
+  pending: "Pending",
+  awaiting_implementation_approval: "Plan approval needed",
+  awaiting_approval: "Final approval needed",
+};
+
+function RunReview({ plan, review }: Pick<Task, "plan" | "review">) {
+  return (
+    <details className="run-details">
+      <summary>Review</summary>
+      <div className="review-content">
+        {plan && <section>
+          <h4>Plan</h4>
+          <p>{plan.summary}</p>
+          {plan.steps.length > 0 && (
+            <ol>
+              {plan.steps.map((step, index) => (
+                <li key={index}>
+                  <strong>{step.change}</strong>
+                  <div>Files: {step.files.map((file) => typeof file === "string" ? file : `${file.path} (${file.status})`).join(", ") || "None"}</div>
+                  <div>Verify: {step.verification}</div>
+                </li>
+              ))}
+            </ol>
+          )}
+          {([
+            ["Assumptions", plan.assumptions],
+            ["Open questions", plan.open_questions],
+          ] as const).map(([title, notes]) => notes && notes.length > 0 && (
+            <div key={title}>
+              <h5>{title}</h5>
+              <ul>{notes.map((note, index) => <li key={index}>{note}</li>)}</ul>
+            </div>
+          ))}
+        </section>}
+        {review && <section>
+          <h4>Worktree diff</h4>
+          {review.diff
+            ? <pre tabIndex={0} aria-label="Worktree diff"><code>{review.diff}</code></pre>
+            : <p>No changes in the worktree diff.</p>}
+        </section>}
+        {review?.checks.map((check) => (
+          <section key={check.name}>
+            <h4>{check.name} · {check.status}</h4>
+            <p>{check.output}</p>
+          </section>
+        ))}
+        {([
+          ["Test coverage review", review?.test_review],
+          ["Security review", review?.security_review],
+          ["Correctness review", review?.correctness_review],
+        ] as const).map(([title, output]) => output && (
+          <section key={title}>
+            <h4>{title}</h4>
+            <p>{output}</p>
+          </section>
+        ))}
+      </div>
+    </details>
   );
 }
 

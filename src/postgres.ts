@@ -8,6 +8,7 @@ import postgres from "postgres";
 import { defaultHarness, optionalAgents, type Harness, type MaintenanceSchedule, type OptionalAgent, type Scenario, type WorkflowSnapshot, type WorkflowState } from "./domain.js";
 import { runHarness } from "./harness.js";
 import { migrations } from "./migrations.js";
+import { decodePlan, planningPrompt } from "./planning.js";
 import { scenarioFromJson } from "./scenario.js";
 
 type Sql = ReturnType<typeof postgres>;
@@ -384,14 +385,16 @@ export async function acceptTask(sql: Sql, runId: string, report: (text: string)
     snapshot.harness = harness;
     const started = new Date().toISOString();
     report(`Planning with ${harness}…`);
-    const output = await runHarness(harness, snapshot.repository.local_path, `Inspect this repository read-only. Analyze the task and produce a concrete implementation plan. Objective: ${snapshot.task.objective}. Respond with a short summary and numbered steps.`, report);
+    const root = snapshot.repository.local_path;
+    const output = await runHarness(harness, root, planningPrompt(snapshot.task.objective), report);
+    const plan = await decodePlan(output, root);
     snapshot.transitions.push({ previous: snapshot.run.state, current: "scanning", occurred_at: started });
     snapshot.transitions.push({ previous: "scanning", current: "planning", occurred_at: new Date().toISOString() });
     snapshot.transitions.push({ previous: "planning", current: "awaiting_implementation_approval", occurred_at: new Date().toISOString() });
     snapshot.run.state = "awaiting_implementation_approval";
-    snapshot.plan = { summary: output, steps: [] };
+    snapshot.plan = plan;
     snapshot.live = true;
-    snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "planner", attempt: 1, status: "succeeded", started_at: started, finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify({ summary: output, steps: [] }), error: null });
+    snapshot.attempts.push({ execution: { id: randomUUID(), run_id: runId, role: "planner", attempt: 1, status: "succeeded", started_at: started, finished_at: new Date().toISOString() }, events: [], output_json: JSON.stringify(plan), error: null });
     await transaction`
       UPDATE maintenance_runs SET revision = revision + 3,
         snapshot = ${JSON.stringify(snapshot)}::text::jsonb

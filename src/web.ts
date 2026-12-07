@@ -132,7 +132,7 @@ export async function startWebServer(dsn: string): Promise<void> {
   const port = Number(process.env.PORT ?? 3000);
   server.listen(port, "127.0.0.1", () => {
     const address = server.address() as AddressInfo;
-    console.log(`Maintenance tasks available at http://127.0.0.1:${address.port}`);
+    console.log(`007 is running at http://127.0.0.1:${address.port}`);
   });
   server.on("error", (error) => {
     console.error(error.message);

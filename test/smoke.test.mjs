@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
@@ -110,6 +110,149 @@ test("builds the TypeScript entry point from scratch", async (t) => {
   });
 
   const skip = testDsn ? false : "set AUTOMAINTAINER_TEST_DSN to a disposable PostgreSQL server";
+  const structuredPlan = {
+    summary: "Make plan review clearer.",
+    steps: [
+      {
+        change: "Render an ordered list of steps.",
+        files: [{ path: "client/src/main.tsx", status: "existing" }],
+        verification: "Open the plan and confirm the first change is numbered 1.",
+      },
+      {
+        change: "Add a reusable plan fixture.",
+        files: [{ path: "test/fixtures/plan.json", status: "new" }],
+        verification: "Run npm test and confirm the fixture decodes successfully.",
+      },
+    ],
+    assumptions: ["The approval process stays in place."],
+    open_questions: ["Should the verification text include a link?"],
+  };
+  const malformed = "  Planner review\n\n1. Inspect the task.\n";
+  const invalid = [
+    { ...structuredPlan, summary: " " },
+    ...[
+      { change: "" },
+      { verification: " " },
+      { files: [{ path: "../outside.ts", status: "new" }] },
+      { files: [{ path: "/absolute.ts", status: "new" }] },
+      { files: [{ path: "missing.ts", status: "existing" }] },
+      { files: [{ path: "client/src/main.tsx", status: "new" }] },
+      { files: [{ path: "client/src", status: "existing" }] },
+      { files: [{ path: "client/src/main.tsx", status: "modified" }] },
+    ].map((patch) => ({ ...structuredPlan, steps: [{ ...structuredPlan.steps[0], ...patch }] })),
+  ].map((plan) => JSON.stringify(plan, null, 2));
+  const { decodePlan, planningPrompt } = await import(join(project, "dist/planning.js"));
+
+  await t.test("decodes a structured plan in order and preserves invalid responses verbatim", async () => {
+    const json = JSON.stringify(structuredPlan);
+    assert.deepEqual(await decodePlan(json, project), structuredPlan);
+    assert.deepEqual(await decodePlan(`\`\`\`json\n${json}\n\`\`\`\n`, project), structuredPlan);
+    for (const output of [malformed, ...invalid]) {
+      assert.deepEqual(await decodePlan(output, project), { summary: output, steps: [] });
+    }
+  });
+
+  const { runHarness } = await import(join(project, "dist/harness.js"));
+  const fakeBin = join(project, "fake-bin");
+  mkdirSync(fakeBin);
+  for (const [command, requiredFlags] of [
+    ["codex", ["exec", "--sandbox=read-only", "--json"]],
+    ["claude", ["--print", "--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep"]],
+  ]) {
+    writeFileSync(join(fakeBin, command), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+for (const flag of ${JSON.stringify(requiredFlags)}) if (!args.includes(flag)) process.exit(1);
+if (args.some((arg) => arg.startsWith("--ask-for-approval"))) process.exit(1);
+let prompt = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => prompt += chunk);
+process.stdin.on("end", () => {
+  if (!prompt.includes('"open_questions"')) process.exit(1);
+  if (process.env.TEST_PLAN_FAILURE === "1") {
+    console.error("Planner fixture failed");
+    process.exitCode = 17;
+    return;
+  }
+  const output = process.env.TEST_PLAN_OUTPUT;
+  const event = ${command === "codex"}
+    ? { type: "item.completed", item: { type: "agent_message", text: output } }
+    : { type: "result", result: output };
+  console.log(JSON.stringify(event));
+});
+`, { mode: 0o755 });
+  }
+
+  async function withPlannerEnvironment(t, run) {
+    const keys = ["PATH", "TEST_PLAN_OUTPUT", "TEST_PLAN_FAILURE"];
+    const saved = keys.map((key) => process.env[key]);
+    t.after(() => {
+      for (const [index, key] of keys.entries()) {
+        if (saved[index] === undefined) delete process.env[key];
+        else process.env[key] = saved[index];
+      }
+    });
+    process.env.PATH = `${fakeBin}${delimiter}${process.env.PATH}`;
+    await run();
+  }
+
+  await t.test("uses the same plan format with both read-only harnesses", { skip: shell }, async (t) => {
+    await withPlannerEnvironment(t, async () => {
+      for (const harness of ["codex", "claude"]) {
+        process.env.TEST_PLAN_OUTPUT = JSON.stringify(structuredPlan);
+        const output = await runHarness(harness, project, planningPrompt("Improve plan review"), () => {});
+        assert.deepEqual(await decodePlan(output, project), structuredPlan);
+      }
+    });
+  });
+
+  await t.test("saves live plans at the approval gate and reads a previously saved text plan", { skip: skip || shell }, async (t) => {
+    await withPlannerEnvironment(t, async () => withDatabase(async (sql) => {
+      const { acceptTask, createTask, listTasks, loadRun, migrate, setConfiguration } = await import(join(project, "dist/postgres.js"));
+      await migrate(sql);
+      for (const [harness, output, plan] of [
+        ["codex", JSON.stringify(structuredPlan), structuredPlan],
+        ["claude", malformed, { summary: malformed, steps: [] }],
+        ["codex", invalid[0], { summary: invalid[0], steps: [] }],
+      ]) {
+        await setConfiguration(sql, [], harness);
+        process.env.TEST_PLAN_OUTPUT = output;
+        const id = await createTask(sql, "Improve plan review", project);
+        await acceptTask(sql, id);
+        const snapshot = await loadRun(sql, id);
+        assert.equal(snapshot.run.state, "awaiting_implementation_approval");
+        assert.deepEqual(snapshot.approvals, []);
+        assert.equal(snapshot.worktree, null);
+        assert.deepEqual(snapshot.plan, plan);
+        assert.deepEqual(JSON.parse(snapshot.attempts[0].output_json), plan);
+        assert.deepEqual((await listTasks(sql)).find((task) => task.run_id === id).plan, plan);
+      }
+
+      await setConfiguration(sql, [], "codex");
+      const failedId = await createTask(sql, "A planner failure", project);
+      const before = await loadRun(sql, failedId);
+      process.env.TEST_PLAN_FAILURE = "1";
+      const logs = [];
+      await assert.rejects(acceptTask(sql, failedId, (line) => logs.push(line)), /exited with code 17/);
+      assert.ok(logs.includes("Planner fixture failed"));
+      assert.deepEqual(await loadRun(sql, failedId), before);
+
+      const id = await createTask(sql, "Previously saved task", project);
+      const legacy = { summary: "Legacy summary\n\n1. First change\n", steps: [] };
+      await sql`
+        UPDATE maintenance_runs
+        SET snapshot = jsonb_set(
+          jsonb_set(snapshot, '{plan}', ${sql.json(legacy)}),
+          '{run,state}', '"awaiting_implementation_approval"'::jsonb
+        )
+        WHERE id = ${id}
+      `;
+      assert.deepEqual((await loadRun(sql, id)).plan, legacy);
+      const task = (await listTasks(sql)).find((task) => task.run_id === id);
+      assert.equal(task.state, "awaiting_implementation_approval");
+      assert.deepEqual(task.plan, legacy);
+    }));
+  });
+
   await t.test("lists the weekly fixture exactly", { skip }, async () => {
     await withDatabase(async (sql, env) => {
       await sql`
